@@ -1,213 +1,309 @@
+###############################################################################
+# Cryptographic Primitives
+#
+# All of the cryptographic functions you need for this assignment are contained
+# within this library.
+#
+# For your convenience, we have abstracted away all of the pesky underlying 
+# data types so that you can focus on building the messenger without getting 
+# caught up with conversions.
+#
+# Keys, hash outputs, ciphertexts, and signatures are all in bytes, and input
+# plaintexts are strings.
+# 
+# CS 255
+# 1/12/25
+# 
+# lib.py
+# Adapted into Python by Ari Glenn
+###############################################################################
+from Crypto.Cipher import AES
+from Crypto.Hash import HMAC, SHA256, SHA384
+from Crypto.PublicKey import ECC
+from Crypto.Signature import DSS
+from Crypto.Random import get_random_bytes
+from Crypto.Protocol.DH import key_agreement
+from Crypto.Protocol.KDF import HKDF
+import functools
 
-from lib import (
-    gen_random_salt,
-    generate_eg,
-    compute_dh,
-    verify_with_ecdsa,
-    hmac_to_aes_key,
-    hmac_to_hmac_key,
-    hkdf,
-    encrypt_with_gcm,
-    decrypt_with_gcm,
-    gov_encryption_data_str,
-)
 
 
-class MessengerClient:
-    def __init__(self, cert_authority_public_key: bytes, gov_public_key: bytes):
-        self.ca_public_key = cert_authority_public_key
-        self.gov_public_key = gov_public_key
-        self.conns = {}
-        self.certs = {}
-        self.username = None
-        self.dh_pair = None
 
-    def generate_certificate(self, username: str) -> dict:
-        self.username = username
-        self.dh_pair = generate_eg()
+gov_encryption_data_str = "AES-GENERATION"
 
-        return {
-            "username": username,
-            "public_key": self.dh_pair["public"]
-        }
 
-    def receive_certificate(self, certificate: dict, signature: bytes) -> None:
-        if not verify_with_ecdsa(
-            self.ca_public_key, str(certificate), signature
-        ):
-            raise ValueError("Invalid certificate signature")
+def generate_eg() -> dict:
+    """
+    Generates an El Gamal key pair
 
-        if "username" not in certificate or "public_key" not in certificate:
-            raise ValueError("Invalid certificate")
 
-        self.certs[certificate["username"]] = certificate.copy()
+    Returns:
+        pair of ElGamal keys as an object
+            public: bytes
+            private: bytes
+    """
+    key = ECC.generate(curve="P-384")
+    # Export keys in binary
+    return {"public": key.public_key().export_key(format="DER"), "private": key.export_key(format="DER")}
 
-    def _initialize_connection(self, name: str):
-        if name not in self.certs:
-            raise ValueError("Certificate not found")
 
-        if self.username is None or self.dh_pair is None:
-            raise ValueError("Generate your certificate first")
+def gen_random_salt(length: int = 16) -> bytes:
+    """
+    Generates a random salt/IV
 
-        peer_public = self.certs[name]["public_key"]
-        shared_secret = compute_dh(self.dh_pair["private"], peer_public)
 
-        root_key, chain_key = hkdf(
-            shared_secret,
-            b"CS255-INITIAL-RATCHET",
-            "double-ratchet"
-        )
+    Inputs:
+        length: int (default to 16)
 
-        if self.username < name:
-            send_chain = chain_key
-            recv_root, recv_chain = hkdf(
-                shared_secret,
-                b"CS255-INITIAL-RATCHET",
-                "double-ratchet-reverse"
-            )
-        else:
-            recv_chain = chain_key
-            recv_root, send_chain = hkdf(
-                shared_secret,
-                b"CS255-INITIAL-RATCHET",
-                "double-ratchet-reverse"
-            )
 
-        self.conns[name] = {
-            "root_key": root_key,
-            "send_chain": send_chain,
-            "recv_chain": recv_chain,
-            "dh_pair": self.dh_pair.copy(),
-            "remote_public": peer_public,
-            "send_count": 0,
-            "recv_count": 0
-        }
+    Returns:
+        random byte string of specified length: bytes
+    """
+    return get_random_bytes(length)
 
-        return self.conns[name]
 
-    def _ratchet(self, conn: dict, remote_public: bytes):
-        shared_secret = compute_dh(
-            conn["dh_pair"]["private"],
-            remote_public
-        )
+def verify_with_ecdsa(public_key: bytes, message: str, signature: bytes) -> bool:
+    """
+    Verifies an ECDSA signature
 
-        new_root, recv_chain = hkdf(
-            shared_secret,
-            conn["root_key"],
-            "double-ratchet"
-        )
 
-        conn["root_key"] = new_root
-        conn["recv_chain"] = recv_chain
-        conn["remote_public"] = remote_public
-        conn["recv_count"] = 0
+    Inputs:
+        public_key: bytes
+        message: string
+        signature: bytes
 
-        conn["dh_pair"] = generate_eg()
 
-        shared_secret = compute_dh(
-            conn["dh_pair"]["private"],
-            remote_public
-        )
+    Returns:
+        verification: bool
+    """
+    # Convert key to ECC key object
+    public_key = ECC.import_key(public_key)
+    # Create cryptographic hash object and hash message
+    h = SHA384.new(str_to_bytes(message))
+    # Digital signature standard
+    verifier = DSS.new(public_key, "fips-186-3")
+    try:
+        verifier.verify(h, signature)
+        return True
+    except ValueError:
+        return False
+    
+def encrypt_with_gcm(key: bytes, plaintext: str, iv: bytes, authenticated_data: str = "") -> tuple[bytes, bytes]:
+    """
+    Encrypts using AES-GCM
 
-        new_root, send_chain = hkdf(
-            shared_secret,
-            conn["root_key"],
-            "double-ratchet"
-        )
 
-        conn["root_key"] = new_root
-        conn["send_chain"] = send_chain
-        conn["send_count"] = 0
+    Inputs:
+        key (to encrypt with): bytes
+        plaintext (str to be encrypted): string
+        iv (nonce generated from gen_random_salt()): bytes
+        authenticated_data (optional string): string
 
-    def send_message(self, name: str, plaintext: str) -> tuple[dict, tuple[bytes, bytes]]:
-        conn = self.conns.get(name) or self._initialize_connection(name)
 
-        message_key = hmac_to_aes_key(
-            conn["send_chain"], "message"
-        )
+    Returns:
+        ciphertext_info: tuple of [ciphertext, tag]
+    """
+    # Create cipher from key and iv
+    cipher = AES.new(key, AES.MODE_GCM, nonce=iv)
+    # Convert authenticated_data to bytes
+    cipher.update(str_to_bytes(authenticated_data))
+    # Convert plaintext to bytes
+    if type(plaintext) == str:
+        plaintext = str_to_bytes(plaintext)
+    # Encrypt plaintext
+    ciphertext_info = cipher.encrypt_and_digest(plaintext)
+    return ciphertext_info
 
-        next_chain = hmac_to_hmac_key(
-            conn["send_chain"], "chain"
-        )
 
-        gov_pair = generate_eg()
+def decrypt_with_gcm(key: bytes, ciphertext_info: tuple[bytes, bytes], iv: bytes, authenticated_data: str = "", decode_bytes: bool = True) -> str:
+    """
+    Decrypts using AES-GCM
 
-        gov_shared = compute_dh(
-            gov_pair["private"],
-            self.gov_public_key
-        )
 
-        gov_key = hmac_to_aes_key(
-            gov_shared,
-            gov_encryption_data_str
-        )
+    Inputs:
+        key: bytes
+        ciphertext_info: tuple of [ciphertext, tag] (the output from encrypt_with_gcm())
+        iv (used to encrypt): bytes
+        authenticated_data (optional string): string
+        decode_bytes (This is for test_messenger, you should NOT need to set this to False.
+            If False, returns plaintext in bytes instead of string): bool
 
-        iv_gov = gen_random_salt()
 
-        c_gov = encrypt_with_gcm(
-            gov_key,
-            message_key,
-            iv_gov
-        )
+    Returns:
+        plaintext: string (or byte string if decode_bytes set to False)
+    """
+    # Create cipher from key and iv
+    cipher = AES.new(key, AES.MODE_GCM, nonce=iv)
+    # Convert authenticated_data to bytes
+    cipher.update(str_to_bytes(authenticated_data))
+    # Decrypt ciphertext
+    plaintext = cipher.decrypt_and_verify(*ciphertext_info)
+    # Convert bytes to string
+    if decode_bytes:
+        return plaintext.decode("utf-8")
+    return plaintext
 
-        receiver_iv = gen_random_salt()
 
-        header = {
-            "ratchet_public_key": conn["dh_pair"]["public"],
-            "receiver_iv": receiver_iv,
-            "v_gov": gov_pair["public"],
-            "c_gov": c_gov,
-            "iv_gov": iv_gov
-        }
+def compute_dh(my_private_key: bytes, their_public_key: bytes) -> bytes:
+    """
+    Computes Diffie-Hellman key exchange for an EG private key and EG public key
 
-        ciphertext = encrypt_with_gcm(
-            message_key,
-            plaintext,
-            receiver_iv,
-            str(header)
-        )
 
-        conn["send_chain"] = next_chain
-        conn["send_count"] += 1
+    Inputs:
+        my_private_key: should be private key from generate_eg()
+        their_public_key: should be public key from generate_eg()
+        NOTE: my_private_key and their_public_key should be from different calls to generate_eg()
 
-        return header, ciphertext
 
-    def receive_message(self, name: str, message: tuple[dict, tuple[bytes, bytes]]) -> str:
-        header, ciphertext = message
+    Returns:
+        shared secret result of DH exchange: bytes
+    """
+    # Convert keys to ECC key objects
+    my_private_key = ECC.import_key(my_private_key)
+    their_public_key = ECC.import_key(their_public_key)
+    # Define KDF to be used for DH key agreement
+    kdf = functools.partial(HKDF, key_len=32, salt=b"nonce", hashmod=SHA256)
+    # Return shared secret
+    return key_agreement(static_priv=my_private_key, static_pub=their_public_key, kdf=kdf)
 
-        conn = self.conns.get(name) or self._initialize_connection(name)
 
-        required_fields = {
-            "ratchet_public_key",
-            "receiver_iv",
-            "v_gov",
-            "c_gov",
-            "iv_gov"
-        }
+def hmac_to_hmac_key(key: bytes, data: str) -> bytes:
+    """
+    Performs HMAC to derive a new key with the HMAC algorithm
 
-        if not required_fields.issubset(header):
-            raise ValueError("Invalid message header")
 
-        remote_public = header["ratchet_public_key"]
+    Inputs:
+        key: bytes
+        data: string
 
-        if remote_public != conn["remote_public"]:
-            self._ratchet(conn, remote_public)
 
-        message_key = hmac_to_aes_key(
-            conn["recv_chain"], "message"
-        )
+    Returns:
+        hmac_output: bytes
+    """
+    # Compute HMAC output
+    h = HMAC.new(key, digestmod=SHA256)
+    h.update(str_to_bytes(data))
+    hmac_output = h.digest()
+    return hmac_output
 
-        plaintext = decrypt_with_gcm(
-            message_key,
-            ciphertext,
-            header["receiver_iv"],
-            str(header)
-        )
 
-        conn["recv_chain"] = hmac_to_hmac_key(
-            conn["recv_chain"], "chain"
-        )
+def hmac_to_aes_key(key: bytes, data: str) -> bytes:
+    """
+    Derives an AES key using HMAC
 
-        conn["recv_count"] += 1
 
-        return plaintext
+    Inputs:
+        key: bytes
+        data: string
+
+
+    Returns:
+        aes_derived_key: bytes
+    """
+    # Compute HMAC output
+    h = HMAC.new(key, digestmod=SHA256)
+    h.update(str_to_bytes(data))
+    hmac_output = h.digest()
+    # Create AES key from the HMAC output (256 bit)
+    aes_derived_key = hmac_output
+    # Return AES key bytes
+    return aes_derived_key
+
+
+def hkdf(input_key: bytes, salt: bytes, info_str: str) -> tuple[bytes, bytes]:
+    """
+    Calculates HKDF outputs
+
+
+    Inputs:
+        input_key: bytes
+        salt: bytes
+        info_str: string
+
+
+    Returns:
+        hkdf_out1: bytes
+        hkdf_out2: bytes
+    """
+    # Derive an initial key using HMAC on input_key with arbitrary constant
+    hmac = HMAC.new(input_key, msg=b"0", digestmod=SHA256)
+    input_key_hkdf = hmac.digest()
+    # Generate salts for derive_key calls
+    salt1_hmac = HMAC.new(salt, msg=b"salt1", digestmod=SHA256).digest()
+    salt2_hmac = HMAC.new(salt, msg=b"salt2", digestmod=SHA256).digest()
+    # Calculate first HKDF output with salt1
+    hkdf_out1 = HKDF(
+        master=input_key_hkdf,
+        key_len=len(input_key_hkdf), # with len 32
+        salt=salt1_hmac,
+        hashmod=SHA256,
+        context=info_str.encode()
+    )
+    # Calculate second HKDF output with salt2
+    hkdf_out2 = HKDF(
+        master=input_key_hkdf,
+        key_len=len(input_key_hkdf), # with len 32
+        salt=salt2_hmac,
+        hashmod=SHA256,
+        context=info_str.encode()
+    )
+    return hkdf_out1, hkdf_out2
+
+
+###############################################################################
+# Addtional functions for test_messenger.py
+#
+# YOU DO NOT NEED THESE FUNCTIONS FOR MESSENGER.PY
+#
+# ... but they may be helpful if you want to write additional tests for certificate
+# signatures in test_messenger.py
+###############################################################################
+
+
+def generate_ecdsa() -> dict:
+    """
+    Generates an ECDSA key pair
+
+
+    Returns:
+        pair of ECDSA keys as an object
+            public: bytes
+            private: bytes
+    """
+    key = ECC.generate(curve="P-384")
+    return {"public": key.public_key().export_key(format="DER"), "private": key.export_key(format="DER")}
+
+
+def sign_with_ecdsa(private_key: bytes, message: str) -> bytes:
+    """
+    Signs a message with ECDSA
+
+
+    Inputs:
+        private_key: bytes
+        message: string
+
+
+    Returns:
+        signature: bytes
+    """
+    # Convert key to ECC key object
+    private_key = ECC.import_key(private_key)
+    h = SHA384.new(str_to_bytes(message))
+    signer = DSS.new(private_key, "fips-186-3")
+    return signer.sign(h)
+
+
+def str_to_bytes(s: str) -> bytes:
+    """
+    Converts string to bytes
+
+
+    Inputs:
+        s: string
+
+
+    Returns:
+        byte string
+    """
+    return s.encode("utf-8")
